@@ -110,6 +110,7 @@ const App: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [aiAnalysis, setAiAnalysis] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   // Tema Corporativo Claro Padrão Fixo (Garante interface sempre clara e visível)
   const [darkMode, setDarkMode] = useState<boolean>(false);
@@ -331,7 +332,6 @@ const App: React.FC = () => {
   // Estado do usuário corporativo Microsoft 365
   const [msUser, setMsUser] = useState<MicrosoftUser | null>(() => securityService.getCurrentMicrosoftUser());
 
-  const [localGeminiKey, setLocalGeminiKey] = useState(() => localStorage.getItem('assettrack_gemini_api_key') || '');
   const [storageMode, setStorageMode] = useState<StorageMode>(() => {
     const saved = localStorage.getItem('assettrack_storage_mode') as StorageMode;
     if (saved === 'sharepoint' || saved === 'cloud' || saved === 'local') return saved;
@@ -339,7 +339,6 @@ const App: React.FC = () => {
     return 'sharepoint';
   });
   const [customFirebaseConfig, setCustomFirebaseConfig] = useState(() => localStorage.getItem('assettrack_custom_firebase_config') || '');
-  const [showApiKey, setShowApiKey] = useState(false);
   const [securityConfig, setSecurityConfig] = useState<SecurityConfig>(() => securityService.getSecurityConfig());
 
   const authCheck = useMemo(() => {
@@ -347,11 +346,6 @@ const App: React.FC = () => {
   }, [user, securityConfig, msUser]);
 
   const handleSaveSecurity = () => {
-    if (localGeminiKey) {
-      localStorage.setItem('assettrack_gemini_api_key', localGeminiKey.trim());
-    } else {
-      localStorage.removeItem('assettrack_gemini_api_key');
-    }
     localStorage.setItem('assettrack_storage_mode', storageMode);
     
     if (customFirebaseConfig) {
@@ -370,6 +364,7 @@ const App: React.FC = () => {
     window.location.reload();
   };
   
+  const aiPanelRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const serialInputRef = useRef<HTMLInputElement>(null);
   const photoUploadInputRef = useRef<HTMLInputElement>(null);
@@ -762,16 +757,22 @@ const App: React.FC = () => {
   const handleAiAnalysis = async () => {
     const selectedAssets = assets.filter(a => selectedIds.has(a.id));
     if (selectedAssets.length === 0) {
-      return alert('Por favor, selecione ao menos um item no inventário para consultar a ficha técnica.');
+      setAiAnalysis(null);
+      setAiError('Por favor, selecione ao menos um item na tabela de inventário (caixa de seleção à esquerda) para consultar a ficha técnica.');
+      setTimeout(() => aiPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 50);
+      return;
     }
+    setAiError(null);
+    setAiAnalysis(null);
     setAnalyzing(true);
+    setTimeout(() => aiPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 50);
     try {
       const result = await geminiService.analyzeInventory(selectedAssets);
-      setAiAnalysis(result || null);
+      setAiAnalysis(result || 'Nenhum dado retornado para o equipamento selecionado.');
     } catch (err: any) {
       console.error('Erro na análise:', err);
-      const errMsg = err?.message || 'Erro inesperado ao consultar o serviço corporativo de IA da Cirion Technologies.';
-      alert(errMsg);
+      const errMsg = err?.message || 'Erro inesperado ao consultar o serviço de Ficha Técnica por IA.';
+      setAiError(errMsg);
     } finally {
       setAnalyzing(false);
     }
@@ -1100,7 +1101,7 @@ const App: React.FC = () => {
       )}
 
       <header className={`border-b-2 sticky top-0 z-40 shadow-sm transition-colors ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-[4rem] h-auto py-2 sm:py-0 sm:h-16 w-full flex items-center justify-between gap-2 sm:gap-4">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-[4rem] py-2 w-full flex flex-wrap items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
             <div className="bg-blue-600 p-2 sm:p-2.5 rounded-xl shadow-md flex items-center justify-center text-white shrink-0">
               <i className="fa-solid fa-qrcode text-base sm:text-lg"></i>
@@ -1118,12 +1119,12 @@ const App: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-1 sm:gap-1.5 lg:gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-1 sm:gap-1.5 min-w-0">
             {/* Botão de Conexão SharePoint Online */}
             <button
               type="button"
               onClick={() => setShowSharePointModal(true)}
-              className={`h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center gap-1.5 sm:gap-2 border-2 transition-all shadow-sm shrink-0 whitespace-nowrap ${
+              className={`h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center gap-1.5 border-2 transition-all shadow-sm shrink-0 whitespace-nowrap ${
                 storageMode === 'sharepoint'
                   ? (darkMode ? 'bg-blue-950/40 border-blue-500/70 text-blue-300 hover:bg-blue-900/50' : 'bg-blue-50 border-blue-400 text-blue-800 hover:bg-blue-100')
                   : (darkMode ? 'bg-slate-800 border-slate-700 text-slate-400' : 'bg-slate-100 border-slate-200 text-slate-600')
@@ -1142,7 +1143,7 @@ const App: React.FC = () => {
                 setMfaReason('Validação de Política Corporativa no Microsoft Authenticator');
                 setShowMfaModal(true);
               }}
-              className={`h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center gap-1.5 sm:gap-2 border-2 transition-all shadow-sm shrink-0 whitespace-nowrap ${
+              className={`h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center gap-1.5 border-2 transition-all shadow-sm shrink-0 whitespace-nowrap ${
                 msUser?.mfaVerified
                   ? 'bg-emerald-50 border-emerald-400 text-emerald-700'
                   : 'bg-blue-50 border-blue-400 text-blue-700 hover:bg-blue-100'
@@ -1152,10 +1153,10 @@ const App: React.FC = () => {
               <svg className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-1 16l-4-4 1.41-1.41L11 14.17l6.59-6.59L19 9l-8 8z" />
               </svg>
-              <span className="text-xs font-bold whitespace-nowrap hidden lg:inline">
+              <span className="text-xs font-bold whitespace-nowrap hidden 2xl:inline">
                 {msUser?.mfaVerified ? 'MFA Verificado' : 'Microsoft Authenticator'}
               </span>
-              <span className="text-[11px] font-black lg:hidden">
+              <span className="text-[11px] font-black 2xl:hidden">
                 MFA
               </span>
             </button>
@@ -1164,7 +1165,7 @@ const App: React.FC = () => {
               <button
                 type="button"
                 onClick={handleMicrosoftLogin}
-                className="h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center gap-1.5 sm:gap-2 border-2 transition-all shadow-sm font-black text-xs bg-blue-600 hover:bg-blue-700 text-white border-blue-700 active:scale-95 shrink-0 whitespace-nowrap"
+                className="h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center gap-1.5 border-2 transition-all shadow-sm font-black text-xs bg-blue-600 hover:bg-blue-700 text-white border-blue-700 active:scale-95 shrink-0 whitespace-nowrap"
                 title="Entrar com Microsoft Entra ID / Microsoft 365"
               >
                 <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="currentColor">
@@ -1179,11 +1180,11 @@ const App: React.FC = () => {
               type="button"
               onClick={handleDownloadStandaloneHtmlDirect}
               disabled={isDownloadingHtml}
-              className="h-9 sm:h-10 rounded-xl px-2.5 sm:px-3.5 flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white shadow-sm text-xs font-bold shrink-0 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+              className="h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white shadow-sm text-xs font-bold shrink-0 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer whitespace-nowrap"
               title="Baixar HTML Autônomo Blindado (Executa direto no computador sem VS Code nem Node)"
             >
               <i className={`fa-solid ${isDownloadingHtml ? 'fa-spinner fa-spin' : 'fa-download'}`}></i>
-              <span className="hidden xl:inline">{isDownloadingHtml ? 'Baixando...' : 'Baixar HTML Blindado'}</span>
+              <span className="hidden 2xl:inline">{isDownloadingHtml ? 'Baixando...' : 'HTML Blindado'}</span>
             </button>
 
             {/* Guia de Distribuição M365 */}
@@ -1214,6 +1215,7 @@ const App: React.FC = () => {
             ) : null}
 
             <button 
+              type="button"
               onClick={() => fetchAssets()}
               className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center border-2 transition-all bg-slate-100 border-slate-200 text-slate-600 hover:bg-slate-200 active:scale-95 shrink-0"
               title="Atualizar Inventário"
@@ -1221,41 +1223,34 @@ const App: React.FC = () => {
               <i className={`fa-solid fa-arrows-rotate ${loading ? 'animate-spin text-blue-600' : ''}`}></i>
             </button>
 
-            <a 
-              href="/api/download-standalone-html"
-              download="cirion-coletor-ativos-blindado.html"
-              className={`h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center justify-center gap-1.5 border-2 transition-all shrink-0 whitespace-nowrap bg-emerald-50 border-emerald-300 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:border-emerald-700 dark:text-emerald-300`}
-              title="Baixar HTML Completo e Blindado para rodar em qualquer computador sem servidor"
-            >
-              <i className="fa-solid fa-file-shield text-emerald-600 dark:text-emerald-400"></i>
-              <span className="text-xs font-bold hidden xl:inline">HTML Blindado</span>
-            </a>
-
             <button 
+              type="button"
               onClick={() => setShowSecurityModal(true)}
               className={`h-9 sm:h-10 rounded-xl px-2.5 sm:px-3 flex items-center justify-center gap-1.5 border-2 transition-all shrink-0 whitespace-nowrap ${darkMode ? 'bg-slate-800 border-slate-700 text-blue-400 hover:bg-slate-700' : 'bg-slate-100 border-slate-200 text-blue-600 hover:bg-slate-200'}`}
               title="Configurações de Segurança e Conexão"
             >
               <i className="fa-solid fa-shield-halved"></i>
-              <span className="text-xs font-bold hidden lg:inline">Segurança</span>
+              <span className="text-xs font-bold hidden 2xl:inline">Segurança</span>
             </button>
 
             <button 
+              type="button"
               onClick={() => setShowScanner(true)}
               className="bg-emerald-600 hover:bg-emerald-500 text-white px-2.5 sm:px-3.5 py-2 h-9 sm:h-10 rounded-xl hidden sm:flex items-center gap-1.5 font-black text-xs sm:text-sm shadow-md active:scale-95 transition-all shrink-0 whitespace-nowrap"
               title="Abrir Câmera para Escanear QR Code / Código de Barras"
             >
               <i className="fa-solid fa-qrcode text-sm"></i>
-              <span className="hidden xl:inline">Scan QR</span>
+              <span className="hidden lg:inline">Scan QR</span>
             </button>
 
             <button 
+              type="button"
               onClick={openNewForm}
-              className="bg-blue-600 hover:bg-blue-700 text-white px-3 sm:px-4 py-2 h-9 sm:h-10 rounded-xl flex items-center gap-1.5 sm:gap-2 font-black text-xs sm:text-sm shadow-md active:scale-95 transition-all shrink-0 whitespace-nowrap"
-              title="Cadastrar Novo Ativo"
+              className="bg-blue-600 hover:bg-blue-700 text-white px-3 sm:px-4 py-2 h-9 sm:h-10 rounded-xl flex items-center gap-1.5 sm:gap-2 font-black text-xs sm:text-sm shadow-md active:scale-95 transition-all shrink-0 whitespace-nowrap cursor-pointer"
+              title="Incluir Novo Item no Inventário"
             >
               <i className="fa-solid fa-plus"></i>
-              <span className="hidden sm:inline">Novo Item</span>
+              <span>Novo Item</span>
             </button>
           </div>
         </div>
@@ -1425,9 +1420,9 @@ const App: React.FC = () => {
                 type="button"
                 onClick={handleAiAnalysis} 
                 disabled={analyzing} 
-                className={`w-full flex items-center gap-3.5 text-left group transition-opacity ${selectedIds.size === 0 ? 'opacity-50 grayscale' : 'opacity-100'}`}
+                className={`w-full flex items-center gap-3.5 text-left group transition-opacity cursor-pointer ${selectedIds.size === 0 ? 'opacity-70' : 'opacity-100'}`}
              >
-                <div className={`p-3 rounded-xl shrink-0 transition-colors ${analyzing ? 'bg-slate-500/10 text-slate-500' : 'bg-purple-500/10 text-purple-500 group-hover:bg-purple-600 group-hover:text-white'}`}>
+                <div className={`p-3 rounded-xl shrink-0 transition-colors ${analyzing ? 'bg-purple-500/20 text-purple-600' : 'bg-purple-500/10 text-purple-500 group-hover:bg-purple-600 group-hover:text-white'}`}>
                   <i className={`fa-solid ${analyzing ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'} text-xl`}></i>
                 </div>
                 <div className="min-w-0">
@@ -1436,23 +1431,57 @@ const App: React.FC = () => {
                 </div>
              </button>
              <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400 font-semibold mt-auto">
-               <span>Diagnóstico Gemini</span>
-               <span className="text-purple-600 dark:text-purple-400 font-bold">{selectedIds.size > 0 ? 'Pronto para analisar' : 'Selecione um item'}</span>
+               <span>Diagnóstico IA</span>
+               <button
+                 type="button"
+                 onClick={handleAiAnalysis}
+                 disabled={analyzing}
+                 className="text-purple-600 dark:text-purple-400 font-bold hover:underline cursor-pointer"
+               >
+                 {analyzing ? 'Consultando...' : selectedIds.size > 0 ? 'Gerar ficha técnica →' : 'Selecione um item'}
+               </button>
              </div>
           </div>
         </div>
 
-        {aiAnalysis && (
-          <div className={`border-2 p-5 rounded-2xl animate-in fade-in duration-500 ${darkMode ? 'bg-blue-900/10 border-blue-800 text-blue-200' : 'bg-blue-50 border-blue-100 text-blue-900'}`}>
-            <div className="flex justify-between items-start mb-3">
-              <span className="font-black text-[10px] uppercase tracking-[0.2em] flex items-center gap-2"><i className="fa-solid fa-robot"></i> Ficha Técnica (IA)</span>
-              <button onClick={() => setAiAnalysis(null)} className="opacity-40 hover:opacity-100"><i className="fa-solid fa-xmark"></i></button>
+        <div ref={aiPanelRef}>
+          {analyzing && (
+            <div className={`border-2 p-5 rounded-2xl flex items-center gap-3 animate-pulse ${darkMode ? 'bg-purple-950/20 border-purple-800 text-purple-200' : 'bg-purple-50 border-purple-200 text-purple-900'}`}>
+              <i className="fa-solid fa-spinner fa-spin text-purple-600 text-lg"></i>
+              <div>
+                <p className="text-xs font-black uppercase tracking-wider">Consultando Ficha Técnica por IA...</p>
+                <p className="text-[11px] opacity-80">Buscando especificações de hardware para {selectedIds.size} equipamento(s) selecionado(s).</p>
+              </div>
             </div>
-            <div className="prose prose-sm max-w-none prose-slate dark:prose-invert">
-               <p className="text-sm leading-relaxed whitespace-pre-wrap">{aiAnalysis}</p>
+          )}
+
+          {aiError && !analyzing && (
+            <div className={`border-2 p-5 rounded-2xl ${darkMode ? 'bg-red-950/20 border-red-800 text-red-200' : 'bg-red-50 border-red-200 text-red-900'}`}>
+              <div className="flex justify-between items-start gap-3">
+                <div className="flex items-start gap-3">
+                  <i className="fa-solid fa-triangle-exclamation text-red-500 text-lg mt-0.5 shrink-0"></i>
+                  <div>
+                    <span className="font-black text-[10px] uppercase tracking-[0.2em] block mb-1">Aviso — Ficha Técnica (IA)</span>
+                    <p className="text-sm font-medium leading-relaxed">{aiError}</p>
+                  </div>
+                </div>
+                <button type="button" onClick={() => setAiError(null)} className="opacity-50 hover:opacity-100 p-1 cursor-pointer"><i className="fa-solid fa-xmark"></i></button>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+
+          {aiAnalysis && !analyzing && (
+            <div className={`border-2 p-5 rounded-2xl animate-in fade-in duration-500 ${darkMode ? 'bg-blue-900/10 border-blue-800 text-blue-200' : 'bg-blue-50 border-blue-200 text-blue-950'}`}>
+              <div className="flex justify-between items-start mb-3">
+                <span className="font-black text-[10px] uppercase tracking-[0.2em] flex items-center gap-2 text-blue-700"><i className="fa-solid fa-robot"></i> Ficha Técnica (IA)</span>
+                <button type="button" onClick={() => setAiAnalysis(null)} className="opacity-50 hover:opacity-100 p-1 cursor-pointer"><i className="fa-solid fa-xmark"></i></button>
+              </div>
+              <div className="prose prose-sm max-w-none prose-slate dark:prose-invert">
+                 <p className="text-sm leading-relaxed whitespace-pre-wrap">{aiAnalysis}</p>
+              </div>
+            </div>
+          )}
+        </div>
 
         <section className={`rounded-2xl shadow-sm border-2 overflow-hidden transition-colors ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
           <div className={`p-3.5 sm:p-6 border-b-2 transition-colors ${darkMode ? 'bg-slate-800 border-slate-800' : 'bg-slate-50 border-slate-100'}`}>
@@ -1500,7 +1529,29 @@ const App: React.FC = () => {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                {selectedIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleAiAnalysis}
+                    disabled={analyzing}
+                    className="flex-1 sm:flex-none px-3.5 py-2.5 bg-purple-600 hover:bg-purple-700 disabled:opacity-60 text-white rounded-xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer shadow-sm transition-all active:scale-95 whitespace-nowrap"
+                    title="Gerar Ficha Técnica por IA para os itens selecionados"
+                  >
+                    <i className={`fa-solid ${analyzing ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'} text-sm`}></i>
+                    <span>{analyzing ? 'Gerando Ficha...' : `Ficha Técnica (${selectedIds.size})`}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={openNewForm}
+                  className="flex-1 sm:flex-none px-3.5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer shadow-sm transition-all active:scale-95 whitespace-nowrap"
+                  title="Incluir Novo Item no Inventário"
+                >
+                  <i className="fa-solid fa-plus text-sm"></i>
+                  <span>Incluir Novo Item</span>
+                </button>
                 <button 
+                  type="button"
                   onClick={exportToExcel} 
                   className="flex-1 sm:flex-none p-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer shadow-sm transition-all active:scale-95"
                   title="Exportar planilha Excel formatada (.xlsx)"
@@ -1509,6 +1560,7 @@ const App: React.FC = () => {
                   <span>Excel (.xlsx)</span>
                 </button>
                 <button 
+                  type="button"
                   onClick={exportToCSV} 
                   className={`flex-1 sm:flex-none p-2.5 border-2 rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-95 ${
                     darkMode 
@@ -1521,6 +1573,7 @@ const App: React.FC = () => {
                   <span>CSV</span>
                 </button>
                 <button 
+                  type="button"
                   onClick={() => fileInputRef.current?.click()} 
                   className={`flex-1 sm:flex-none p-2.5 border-2 rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-95 ${
                     darkMode 
@@ -2860,11 +2913,14 @@ const App: React.FC = () => {
                 )}
               </button>
               <button 
+                type="button"
                 onClick={() => {
                   setShowForm(false);
                   setIsCustomType(false);
                   setIsCustomBrand(false);
                   setIsCustomModel(false);
+                  setIsCustomStatus(false);
+                  setIsCustomSituacao(false);
                 }} 
                 className={`px-4 sm:px-6 py-3 sm:py-4 border-2 font-black rounded-xl transition-all text-xs sm:text-sm ${darkMode ? 'border-slate-700 text-slate-400 hover:bg-slate-800' : 'border-slate-200 text-slate-500 hover:bg-white'}`}
               >
@@ -2933,8 +2989,6 @@ const App: React.FC = () => {
         msUser={msUser}
         storageMode={storageMode}
         setStorageMode={setStorageMode}
-        localGeminiKey={localGeminiKey}
-        setLocalGeminiKey={setLocalGeminiKey}
         customFirebaseConfig={customFirebaseConfig}
         setCustomFirebaseConfig={setCustomFirebaseConfig}
         onSaveSecurity={handleSaveSecurity}

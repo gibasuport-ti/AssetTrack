@@ -14,7 +14,7 @@ export default defineConfig(({ mode }) => {
       sourcemap: false
     },
     optimizeDeps: {
-      include: ['xlsx', 'idb', '@google/genai'],
+      include: ['xlsx', 'idb'],
     }
   };
 });

@@ -18,42 +18,60 @@ const getAI = () => {
     if (!apiKey) {
       throw new Error("GEMINI_API_KEY environment variable is not set. Please add it via Settings > Secrets.");
     }
-    aiInstance = new GoogleGenAI({ apiKey });
+    aiInstance = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
   }
   return aiInstance;
 };
 
 const callWithFallbackModel = async (ai: any, params: any): Promise<any> => {
-  const fallbackChain = ["gemini-3.1-flash-lite", "gemini-flash-latest"];
-  const currentModel = params.model || "gemini-3.1-flash-lite";
-  
-  try {
-    return await ai.models.generateContent(params);
-  } catch (error: any) {
-    const errorStr = String(error?.message || error).toLowerCase();
-    const isRetryable = errorStr.includes("429") || 
-                        errorStr.includes("quota") || 
-                        errorStr.includes("resource_exhausted") || 
-                        errorStr.includes("503") || 
-                        errorStr.includes("unavailable") || 
-                        errorStr.includes("high demand") || 
-                        errorStr.includes("not found");
-    
-    if (isRetryable) {
-      const nextModel = fallbackChain.find(m => m !== currentModel) || "gemini-flash-latest";
-      console.warn(`[Gemini Fallback Backend] Modelo ${currentModel} falhou (${errorStr.slice(0, 100)}...). Alternando para ${nextModel}...`);
-      try {
-        return await ai.models.generateContent({
-          ...params,
-          model: nextModel
-        });
-      } catch (fallbackErr: any) {
-        console.error(`[Gemini Fallback Backend] Falha também no modelo alternativo ${nextModel}:`, fallbackErr);
-        throw fallbackErr;
-      }
+  const fallbackChain = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
+  const currentModel = params.model || "gemini-4-hydrogen";
+  const orderedModels = [currentModel, ...fallbackChain.filter((m) => m !== currentModel)];
+
+  let lastError: any = null;
+  for (let i = 0; i < orderedModels.length; i++) {
+    const modelName = orderedModels[i];
+    const cleanConfig = params.config ? { ...params.config } : undefined;
+    if (cleanConfig && modelName === "gemini-4-hydrogen") {
+      delete cleanConfig.temperature;
+      delete cleanConfig.topP;
+      delete cleanConfig.topK;
+      delete cleanConfig.candidateCount;
     }
-    throw error;
+
+    try {
+      return await ai.models.generateContent({
+        ...params,
+        model: modelName,
+        ...(cleanConfig ? { config: cleanConfig } : {}),
+      });
+    } catch (error: any) {
+      lastError = error;
+      const errorStr = String(error?.message || error).toLowerCase();
+      const isRetryable =
+        errorStr.includes("429") ||
+        errorStr.includes("quota") ||
+        errorStr.includes("resource_exhausted") ||
+        errorStr.includes("503") ||
+        errorStr.includes("unavailable") ||
+        errorStr.includes("high demand") ||
+        errorStr.includes("404") ||
+        errorStr.includes("not found");
+
+      if (!isRetryable || i === orderedModels.length - 1) {
+        throw error;
+      }
+      console.warn(`[Gemini Fallback Backend] Modelo ${modelName} falhou (${errorStr.slice(0, 120)}). Alternando para ${orderedModels[i + 1]}...`);
+    }
   }
+  throw lastError;
 };
 
 async function startServer() {
@@ -185,6 +203,17 @@ async function startServer() {
     }
   }));
 
+  // CORS para rotas públicas de API Gemini (permite uso pelo HTML autônomo quando conectado)
+  app.use("/api/gemini", (req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
   // API Route - Google Lens OCR
   app.post("/api/gemini/ocr", async (req, res) => {
     try {
@@ -238,11 +267,10 @@ DIRETRIZES DE MÁXIMA PRECISÃO:
    - No 'fullText', transcreva todo o conteúdo legível da etiqueta em linhas ordenadas.`;
 
       const response = await callWithFallbackModel(ai, {
-        model: "gemini-3.1-flash-lite",
+        model: "gemini-4-hydrogen",
         contents: [imagePart, prompt],
         config: {
           systemInstruction: "Você é o motor OCR do Google Lens de altíssima fidelidade. Extraia com precisão absoluta textos e códigos de etiquetas de TI e inventário.",
-          temperature: 0.05,
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -325,15 +353,14 @@ DIRETRIZES DE MÁXIMA PRECISÃO:
 Organize as informações por modelo de forma clara e profissional.`;
 
       const response = await callWithFallbackModel(ai, {
-        model: 'gemini-flash-latest',
+        model: "gemini-4-hydrogen",
         contents: prompt,
         config: {
           systemInstruction: "Você é um catálogo técnico de hardware. Sua única função é fornecer especificações técnicas (fichas técnicas) precisas de equipamentos eletrônicos. Retorne apenas os dados técnicos formatados em Markdown.",
-          temperature: 0.2,
         },
       });
 
-      res.json({ result: response.text });
+      res.json({ result: response.text || "Nenhum resultado retornado." });
     } catch (error: any) {
       console.error("Erro na API de Análise:", error);
       res.status(500).json({ error: error.message || "Erro interno ao processar a análise." });

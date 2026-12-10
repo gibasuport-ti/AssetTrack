@@ -10,8 +10,6 @@ interface SecurityModalProps {
   user: User | null;
   storageMode: StorageMode;
   setStorageMode: (mode: StorageMode) => void;
-  localGeminiKey: string;
-  setLocalGeminiKey: (key: string) => void;
   customFirebaseConfig: string;
   setCustomFirebaseConfig: (config: string) => void;
   onSaveSecurity: () => void;
@@ -33,8 +31,6 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
   user,
   storageMode,
   setStorageMode,
-  localGeminiKey,
-  setLocalGeminiKey,
   customFirebaseConfig,
   setCustomFirebaseConfig,
   onSaveSecurity,
@@ -54,7 +50,6 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
   const [newDomain, setNewDomain] = useState('');
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [loadingAudit, setLoadingAudit] = useState(false);
-  const [showApiKey, setShowApiKey] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [isMsLoggingIn, setIsMsLoggingIn] = useState(false);
   const [securityStats, setSecurityStats] = useState<any>(null);
@@ -860,36 +855,6 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
                     </button>
                   </div>
                 )}
-              </div>
-
-              {/* Chave da API Gemini */}
-              <div className={`p-4 rounded-2xl border-2 space-y-2 ${
-                darkMode ? 'bg-slate-800/40 border-slate-700/60' : 'bg-slate-50 border-slate-200'
-              }`}>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-black uppercase text-slate-700 dark:text-slate-300">
-                    Chave da API Gemini (OCR & Inteligência Artificial)
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowApiKey(!showApiKey)}
-                    className="text-[10px] font-bold text-blue-500 hover:underline"
-                  >
-                    {showApiKey ? 'Ocultar' : 'Mostrar'}
-                  </button>
-                </div>
-                <input
-                  type={showApiKey ? "text" : "password"}
-                  placeholder="AIzaSy..."
-                  value={localGeminiKey}
-                  onChange={(e) => setLocalGeminiKey(e.target.value)}
-                  className={`w-full px-3 py-2 rounded-xl text-xs font-mono border-2 outline-none transition-all ${
-                    darkMode ? 'bg-slate-800 border-slate-700 text-white focus:border-blue-500' : 'bg-white border-slate-200 text-slate-900 focus:border-blue-500'
-                  }`}
-                />
-                <p className="text-[10px] text-slate-400">
-                  A chave do servidor é utilizada por padrão. Preencha aqui apenas para uso em implantação externa.
-                </p>
               </div>
 
               {/* Firebase Custom Config */}
