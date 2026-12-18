@@ -280,7 +280,7 @@ DIRETRIZES DE MÁXIMA PRECISÃO:
    - No 'fullText', transcreva todo o conteúdo legível da etiqueta em linhas ordenadas.`;
 
       const response = await callWithFallbackModel(ai, {
-        model: "gemini-4-hydrogen",
+        model: "gemini-3.5-flash-lite",
         contents: [imagePart, prompt],
         config: {
           systemInstruction: "Você é o motor OCR do Google Lens de altíssima fidelidade. Extraia com precisão absoluta textos e códigos de etiquetas de TI e inventário.",

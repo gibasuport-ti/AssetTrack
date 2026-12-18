@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { geminiService, OCRResult, DetectedText } from '../services/geminiService';
+import { geminiService, OCRResult } from '../services/geminiService';
 import { prepareImageForOCR } from '../services/imageUtils';
+import {
+  createNativeBarcodeDetector,
+  decodeAllBarcodesFromImage,
+  decodeBarcodeFromCanvas,
+} from '../services/barcodeUtils';
 
 interface BarcodeScannerProps {
   onScan: (code: string, meta?: { serial?: string; patrimonio?: string; marca?: string; modelo?: string }) => void;
@@ -14,14 +19,17 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [barcodeFeedback, setBarcodeFeedback] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(true);
   const [lengthMode, setLengthMode] = useState<ScanLengthMode>('last8');
-  
+
   // Ref para o modo de leitura do código de barras
   const lengthModeRef = useRef<ScanLengthMode>('last8');
   const detectorRef = useRef<any>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const ocrAbortRef = useRef<AbortController | null>(null);
+  const activeTabRef = useRef<ScannerTab>('lens');
 
   // Estados adicionais para o módulo Google Lens
   const [activeTab, setActiveTab] = useState<ScannerTab>('lens'); // Padrão no Lens IA
@@ -37,45 +45,45 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
   const [torchOn, setTorchOn] = useState(false);
   const [hasTorch, setHasTorch] = useState(false);
   const [zoomLevel, setZoomLevel] = useState<number>(1);
+  const [cameraReady, setCameraReady] = useState(false);
 
-  // Sincroniza a ref com o estado
   useEffect(() => {
     lengthModeRef.current = lengthMode;
   }, [lengthMode]);
 
-  // Detector nativo de código de barras
   useEffect(() => {
-    if ('BarcodeDetector' in window) {
-      try {
-        // @ts-ignore
-        detectorRef.current = new window.BarcodeDetector({
-          formats: [
-            'code_128', 'code_39', 'code_93', 'codabar', 
-            'ean_13', 'ean_8', 'qr_code', 'upc_a', 'upc_e', 
-            'itf', 'data_matrix', 'pdf417', 'aztec'
-          ]
-        });
-      } catch (e) {
-        console.warn("Erro ao inicializar BarcodeDetector:", e);
-      }
-    } else {
-      setError('Seu navegador não suporta a detecção nativa de códigos de barras. Mas você pode usar o Google Lens IA!');
-    }
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  // Inicializa detector nativo opcional (ZXing universal já atua em paralelo em todos os navegadores)
+  useEffect(() => {
+    detectorRef.current = createNativeBarcodeDetector();
+    return () => {
+      ocrAbortRef.current?.abort();
+    };
   }, []);
 
   // Efeito para ligar a câmera com resolução alta e foco contínuo
   useEffect(() => {
     let isMounted = true;
+    setCameraError(null);
+    setCameraReady(false);
 
     const startCamera = async () => {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        if (isMounted) {
+          setCameraError('Câmera indisponível neste navegador. Você pode carregar uma foto da etiqueta pela galeria.');
+        }
+        return;
+      }
+
       try {
-        // Para qualquer track ativa antes de iniciar uma nova
         if (streamRef.current) {
           streamRef.current.getTracks().forEach(track => track.stop());
         }
 
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { 
+          video: {
             facingMode: { ideal: 'environment' },
             width: { ideal: 1920, min: 1280 },
             height: { ideal: 1080, min: 720 },
@@ -92,9 +100,9 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
         }
 
-        // Verifica suporte a Lanterna (Torch)
         const track = stream.getVideoTracks()[0];
         if (track) {
           const capabilities = (track.getCapabilities ? track.getCapabilities() : {}) as any;
@@ -104,8 +112,8 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
         }
       } catch (err) {
         console.warn('Câmera indisponível ou permissão negada:', err);
-        if (!('BarcodeDetector' in window)) {
-          setError('Câmera indisponível neste navegador. Você pode carregar uma foto da etiqueta pela galeria.');
+        if (isMounted) {
+          setCameraError('Câmera indisponível ou permissão negada. Você pode carregar uma foto da etiqueta pela galeria.');
         }
       }
     };
@@ -116,6 +124,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
       isMounted = false;
       if (streamRef.current) {
         streamRef.current.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
       }
     };
   }, [activeTab]);
@@ -138,57 +147,101 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
     }
   };
 
-  // Efeito apenas para o loop de detecção tradicional de código de barras
+  // Loop universal de detecção de código de barras (BarcodeDetector + ZXing offline)
   useEffect(() => {
-    let animationFrame: number;
+    let timerId: number | null = null;
+    let cancelled = false;
+    let frameCount = 0;
 
     const scan = async () => {
-      if (!isScanning || activeTab !== 'barcode') return;
+      if (cancelled || !isScanning || activeTab !== 'barcode' || cameraError) return;
 
-      if (videoRef.current && canvasRef.current && videoRef.current.readyState === videoRef.current.HAVE_ENOUGH_DATA) {
-        const canvas = canvasRef.current;
-        const video = videoRef.current;
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      if (video && canvas && video.readyState >= video.HAVE_CURRENT_DATA && video.videoWidth > 0) {
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          // Mantém resolução ideal para leitura rápida e nítida de 1D/QR sem travar CPU
+          const maxDim = 960;
+          const scale = Math.min(1, maxDim / Math.max(vw, vh));
+          const cw = Math.max(1, Math.round(vw * scale));
+          const ch = Math.max(1, Math.round(vh * scale));
+          if (canvas.width !== cw) canvas.width = cw;
+          if (canvas.height !== ch) canvas.height = ch;
 
-        if (ctx && detectorRef.current) {
-          if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
-          if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight;
-          
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          if (zoomLevel > 1) {
+            const cropW = vw / zoomLevel;
+            const cropH = vh / zoomLevel;
+            ctx.drawImage(video, (vw - cropW) / 2, (vh - cropH) / 2, cropW, cropH, 0, 0, cw, ch);
+          } else {
+            ctx.drawImage(video, 0, 0, cw, ch);
+          }
 
-          try {
-            const barcodes = await detectorRef.current.detect(canvas);
-            if (barcodes.length > 0) {
-              let detectedCode = String(barcodes[0].rawValue).trim();
-              
-              if (lengthModeRef.current === 'last8' && detectedCode.length > 8) {
-                detectedCode = detectedCode.slice(-8);
-              }
-
-              setIsScanning(false);
-              onScan(detectedCode);
-              return; 
+          frameCount += 1;
+          const match = await decodeBarcodeFromCanvas(canvas, detectorRef.current, frameCount % 3 === 0);
+          if (!cancelled && match?.rawValue) {
+            let detectedCode = match.rawValue.trim();
+            if (lengthModeRef.current === 'last8' && detectedCode.length > 8) {
+              detectedCode = detectedCode.slice(-8);
             }
-          } catch (e) {
-            // Ignorar frames intermediários
+            setIsScanning(false);
+            onScan(detectedCode);
+            return;
           }
         }
       }
-      
-      if (isScanning && activeTab === 'barcode') {
-        animationFrame = requestAnimationFrame(scan);
+
+      if (!cancelled && isScanning && activeTab === 'barcode' && !cameraError) {
+        timerId = window.setTimeout(scan, 130);
       }
     };
 
-    if (!error && isScanning && activeTab === 'barcode') {
-      animationFrame = requestAnimationFrame(scan);
+    if (isScanning && activeTab === 'barcode' && !cameraError) {
+      timerId = window.setTimeout(scan, 150);
     }
 
-    return () => cancelAnimationFrame(animationFrame);
-  }, [onScan, isScanning, error, activeTab]);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    };
+  }, [onScan, isScanning, activeTab, cameraError, zoomLevel]);
 
-  // Função para processar imagem no Google Lens com alta velocidade e precisão
+  // Processa leitura de código de barras a partir de foto carregada da galeria
+  const processBarcodeImageFile = async (rawImage: string) => {
+    setBarcodeFeedback(null);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Falha ao ler a imagem selecionada.'));
+        el.src = rawImage;
+      });
+      const matches = await decodeAllBarcodesFromImage(img);
+      if (matches.length > 0) {
+        let detectedCode = matches[0].rawValue.trim();
+        if (lengthModeRef.current === 'last8' && detectedCode.length > 8) {
+          detectedCode = detectedCode.slice(-8);
+        }
+        setIsScanning(false);
+        onScan(detectedCode);
+      } else {
+        setBarcodeFeedback('Nenhum código de barras ou QR Code encontrado na imagem. Tente outra foto ou use o Google Lens IA.');
+      }
+    } catch (err: any) {
+      setBarcodeFeedback(err?.message || 'Erro ao decodificar o código de barras da imagem.');
+    }
+  };
+
+  // Função para processar imagem no Google Lens com alta velocidade e sem travamentos
   const processLensImage = async (rawImage: string) => {
+    ocrAbortRef.current?.abort();
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
+
     setLensCapturedImage(rawImage);
     setLensProcessing(true);
     setLensError(null);
@@ -196,71 +249,96 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
     const startTime = Date.now();
 
     try {
-      // 1. Pré-processamento inteligente: redimensiona para 1600px e ajusta contraste
-      const optimizedBase64 = await prepareImageForOCR(rawImage, 1600, 1600, 0.90, true);
-      
-      // 2. Chamada de OCR com modelo Gemini Flash Latest
-      const result = await geminiService.performOCR(optimizedBase64);
+      const optimizedBase64 = await prepareImageForOCR(rawImage, 1280, 1280, 0.85, true);
+      if (controller.signal.aborted) return;
+
+      const result = await geminiService.performOCR(optimizedBase64, 'image/jpeg', controller.signal);
+      if (controller.signal.aborted) return;
+
       setLensResult(result);
       setProcessingTime(Date.now() - startTime);
     } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
       console.error("Erro no OCR Google Lens:", err);
-      setLensError(err.message || 'Erro ao extrair textos da imagem. Verifique a iluminação e tente novamente.');
+      setLensError(err?.message || 'Erro ao extrair textos da imagem. Verifique a iluminação e tente novamente.');
     } finally {
-      setLensProcessing(false);
+      if (!controller.signal.aborted) {
+        setLensProcessing(false);
+      }
     }
   };
 
-  // Captura frame do feed de câmera ativa em altíssima resolução
+  // Captura frame do feed de câmera ativa em alta resolução
   const handleCaptureCamera = () => {
-    if (videoRef.current && canvasRef.current) {
-      const canvas = canvasRef.current;
-      const video = videoRef.current;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        const vw = video.videoWidth || 1920;
-        const vh = video.videoHeight || 1080;
-        canvas.width = vw;
-        canvas.height = vh;
-
-        // Se houver zoom digital, faz o crop central
-        if (zoomLevel > 1) {
-          const cropW = vw / zoomLevel;
-          const cropH = vh / zoomLevel;
-          const startX = (vw - cropW) / 2;
-          const startY = (vh - cropH) / 2;
-          ctx.drawImage(video, startX, startY, cropW, cropH, 0, 0, vw, vh);
-        } else {
-          ctx.drawImage(video, 0, 0, vw, vh);
-        }
-        
-        const base64Data = canvas.toDataURL('image/jpeg', 0.92);
-        processLensImage(base64Data);
-      }
-    } else {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || !streamRef.current) {
       setLensError("Câmera desligada ou indisponível. Por favor, carregue uma foto da galeria.");
+      return;
     }
+
+    if (video.readyState < video.HAVE_CURRENT_DATA || video.videoWidth === 0 || video.videoHeight === 0) {
+      setLensError("A câmera ainda está inicializando o foco. Aguarde um instante e toque em Capturar novamente.");
+      return;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    canvas.width = vw;
+    canvas.height = vh;
+
+    if (zoomLevel > 1) {
+      const cropW = vw / zoomLevel;
+      const cropH = vh / zoomLevel;
+      const startX = (vw - cropW) / 2;
+      const startY = (vh - cropH) / 2;
+      ctx.drawImage(video, startX, startY, cropW, cropH, 0, 0, vw, vh);
+    } else {
+      ctx.drawImage(video, 0, 0, vw, vh);
+    }
+
+    const base64Data = canvas.toDataURL('image/jpeg', 0.90);
+    processLensImage(base64Data);
   };
 
   // Carrega imagem da galeria/arquivos
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     const reader = new FileReader();
     reader.onloadend = () => {
       const base64String = reader.result as string;
-      processLensImage(base64String);
+      if (activeTabRef.current === 'barcode') {
+        processBarcodeImageFile(base64String);
+      } else {
+        processLensImage(base64String);
+      }
     };
     reader.readAsDataURL(file);
   };
 
   const handleResetLens = () => {
+    ocrAbortRef.current?.abort();
+    ocrAbortRef.current = null;
+    setLensProcessing(false);
     setLensCapturedImage(null);
     setLensResult(null);
     setLensError(null);
     setProcessingTime(null);
     setIsScanning(true);
+    if (videoRef.current && streamRef.current) {
+      if (videoRef.current.srcObject !== streamRef.current) {
+        videoRef.current.srcObject = streamRef.current;
+      }
+      videoRef.current.play().catch(() => {});
+    }
   };
 
   const handleSelectCode = (text: string) => {
@@ -365,7 +443,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
         <div className="flex bg-slate-100 p-1.5 border-b border-slate-200">
           <button
             type="button"
-            onClick={() => setActiveTab('lens')}
+            onClick={() => { setActiveTab('lens'); setBarcodeFeedback(null); }}
             className={`flex-1 py-2 rounded-xl text-xs font-black uppercase transition-all flex items-center justify-center gap-2 ${activeTab === 'lens' ? 'bg-white shadow text-blue-600' : 'text-slate-500 hover:text-slate-800'}`}
           >
             <i className="fa-solid fa-camera-retro"></i>
@@ -373,7 +451,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
           </button>
           <button
             type="button"
-            onClick={() => { setActiveTab('barcode'); handleResetLens(); }}
+            onClick={() => { setActiveTab('barcode'); setBarcodeFeedback(null); handleResetLens(); }}
             className={`flex-1 py-2 rounded-xl text-xs font-black uppercase transition-all flex items-center justify-center gap-2 ${activeTab === 'barcode' ? 'bg-white shadow text-blue-600' : 'text-slate-500 hover:text-slate-800'}`}
           >
             <i className="fa-solid fa-barcode"></i>
@@ -383,36 +461,38 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
         
         {/* Visualização de Captura / Câmera */}
         <div className="relative aspect-square sm:aspect-[4/3] bg-slate-950 flex items-center justify-center overflow-hidden">
-          {error && activeTab === 'barcode' ? (
+          {cameraError ? (
             <div className="p-8 text-center text-white">
-              <i className="fa-solid fa-triangle-exclamation text-amber-400 text-4xl mb-3 animate-bounce"></i>
-              <p className="font-bold text-sm leading-relaxed">{error}</p>
-              <button 
+              <i className="fa-solid fa-video-slash text-amber-400 text-4xl mb-3"></i>
+              <p className="font-bold text-sm leading-relaxed">{cameraError}</p>
+              <button
                 type="button"
-                onClick={() => setActiveTab('lens')} 
+                onClick={() => fileInputRef.current?.click()}
                 className="mt-5 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-black text-xs uppercase transition-all flex items-center gap-2 mx-auto"
               >
-                <i className="fa-solid fa-camera"></i> Usar Google Lens IA
+                <i className="fa-solid fa-image"></i> Carregar Foto da Galeria
               </button>
             </div>
           ) : (
             <>
-              {/* Câmera ao vivo */}
+              {/* Câmera ao vivo mantida sempre montada para nunca travar ao voltar da captura */}
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                onLoadedData={() => setCameraReady(true)}
+                onPlaying={() => setCameraReady(true)}
+                style={{
+                  transform: zoomLevel > 1 ? `scale(${zoomLevel})` : 'none',
+                  transformOrigin: 'center center',
+                  transition: 'transform 0.2s ease-out'
+                }}
+                className={`absolute inset-0 w-full h-full object-cover ${lensCapturedImage ? 'opacity-0 pointer-events-none' : ''}`}
+              />
+
               {!lensCapturedImage && (
                 <>
-                  <video 
-                    ref={videoRef} 
-                    autoPlay 
-                    playsInline 
-                    muted
-                    style={{
-                      transform: zoomLevel > 1 ? `scale(${zoomLevel})` : 'none',
-                      transformOrigin: 'center center',
-                      transition: 'transform 0.2s ease-out'
-                    }}
-                    className="absolute inset-0 w-full h-full object-cover" 
-                  />
-                  
                   {/* Controles de Câmera Sobrepostos (Lanterna e Zoom) */}
                   <div className="absolute top-3 right-3 flex flex-col gap-2 z-20">
                     {hasTorch && (
@@ -425,7 +505,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
                         <i className={`fa-solid ${torchOn ? 'fa-bolt' : 'fa-lightbulb'} text-sm`}></i>
                       </button>
                     )}
-                    
+
                     {/* Botão de Zoom Digital */}
                     <div className="bg-slate-900/80 backdrop-blur-md rounded-full p-1 flex flex-col items-center gap-1 shadow-lg border border-white/10">
                       {[1, 2, 3].map((z) => (
@@ -463,11 +543,11 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
                       <div className="absolute top-8 right-8 w-8 h-8 border-t-3 border-r-3 border-cyan-400 rounded-tr-xl pointer-events-none"></div>
                       <div className="absolute bottom-8 left-8 w-8 h-8 border-b-3 border-l-3 border-cyan-400 rounded-bl-xl pointer-events-none"></div>
                       <div className="absolute bottom-8 right-8 w-8 h-8 border-b-3 border-r-3 border-cyan-400 rounded-br-xl pointer-events-none"></div>
-                      
+
                       {/* Badge Central */}
                       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/90 text-white font-bold text-[10px] px-3.5 py-1.5 rounded-full flex items-center gap-2 tracking-wider backdrop-blur-md shadow-xl border border-white/15">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
-                        Aproxime da etiqueta do equipamento
+                        <span className={`w-2 h-2 rounded-full ${cameraReady ? 'bg-emerald-400 animate-ping' : 'bg-amber-400 animate-pulse'}`}></span>
+                        {cameraReady ? 'Aproxime da etiqueta do equipamento' : 'Iniciando câmera...'}
                       </div>
                     </>
                   )}
@@ -478,7 +558,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
               {lensCapturedImage && (
                 <div className="absolute inset-0 w-full h-full bg-slate-950 flex items-center justify-center">
                   <img src={lensCapturedImage} className="w-full h-full object-contain select-none" alt="Etiqueta Capturada" />
-                  
+
                   {/* Linha laser de escaneamento */}
                   {lensProcessing && (
                     <div className="absolute left-0 w-full h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_20px_rgba(34,211,238,0.9)] animate-laser-sweep"></div>
@@ -505,7 +585,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
                         <span className="truncate max-w-full text-[10px] font-black text-white drop-shadow-md">
                           {item.text}
                         </span>
-                        
+
                         {/* Tooltip flutuante */}
                         <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2 py-0.5 bg-slate-950 border border-slate-700 text-white rounded text-[9px] font-bold whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-30 shadow-2xl">
                           {badge.label}: {item.text}
@@ -518,24 +598,24 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
             </>
           )}
         </div>
-        
+
         <canvas ref={canvasRef} className="hidden" />
-        <input 
+        <input
           ref={fileInputRef}
-          type="file" 
-          accept="image/*" 
-          onChange={handleFileUpload} 
-          className="hidden" 
+          type="file"
+          accept="image/*"
+          onChange={handleFileUpload}
+          className="hidden"
         />
-        
+
         {/* Painel Inferior de Ações e Resultados */}
         <div className="p-4 bg-white space-y-3 overflow-y-auto max-h-[42vh]">
-          
+
           {/* MODO CÓDIGO DE BARRAS */}
           {activeTab === 'barcode' && (
             <>
               <div className="flex bg-slate-100 p-1 rounded-xl">
-                <button 
+                <button
                   type="button"
                   onClick={() => setLengthMode('last8')}
                   className={`flex-1 py-2 rounded-lg text-[11px] font-black uppercase transition-all flex items-center justify-center gap-2 ${lengthMode === 'last8' ? 'bg-white shadow text-blue-600' : 'text-slate-500 hover:text-slate-800'}`}
@@ -543,7 +623,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
                   <i className="fa-solid fa-scissors"></i>
                   Últimos 8 Caracteres
                 </button>
-                <button 
+                <button
                   type="button"
                   onClick={() => setLengthMode('full')}
                   className={`flex-1 py-2 rounded-lg text-[11px] font-black uppercase transition-all flex items-center justify-center gap-2 ${lengthMode === 'full' ? 'bg-white shadow text-blue-600' : 'text-slate-500 hover:text-slate-800'}`}
@@ -552,11 +632,25 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
                   Código Completo
                 </button>
               </div>
-              <div className="text-center pt-2 border-t border-slate-100">
+              {barcodeFeedback && (
+                <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl text-amber-800 text-xs font-bold flex items-start gap-2">
+                  <i className="fa-solid fa-circle-info mt-0.5 text-amber-500 flex-shrink-0"></i>
+                  <span>{barcodeFeedback}</span>
+                </div>
+              )}
+              <div className="text-center pt-2 border-t border-slate-100 space-y-2">
                 <p className="text-xs font-bold text-slate-700 flex items-center justify-center gap-2">
                   <i className="fa-solid fa-circle-notch animate-spin text-blue-500 text-xs"></i>
-                  Mantenha a etiqueta na linha vermelha para leitura automática
+                  Mantenha o código de barras ou QR na linha vermelha para leitura automática
                 </p>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 py-2 rounded-xl font-black text-[11px] uppercase flex items-center justify-center gap-2 transition-all border border-slate-200"
+                >
+                  <i className="fa-solid fa-image text-slate-500"></i>
+                  Ler Código de Barras da Galeria
+                </button>
               </div>
             </>
           )}
@@ -564,7 +658,7 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
           {/* MODO GOOGLE LENS IA */}
           {activeTab === 'lens' && (
             <div className="space-y-3">
-              
+
               {/* Botões de Ação Pré-Captura */}
               {!lensCapturedImage && !lensProcessing && (
                 <div className="flex flex-col gap-2.5">
@@ -588,9 +682,9 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
                 </div>
               )}
 
-              {/* Animação de Processamento Otimizada */}
+              {/* Animação de Processamento Otimizada + Botão Cancelar */}
               {lensProcessing && (
-                <div className="py-4 text-center space-y-2 bg-gradient-to-br from-blue-50 to-indigo-50/50 rounded-2xl border border-blue-200 p-4">
+                <div className="py-4 text-center space-y-3 bg-gradient-to-br from-blue-50 to-indigo-50/50 rounded-2xl border border-blue-200 p-4">
                   <div className="relative inline-block">
                     <i className="fa-solid fa-wand-magic-sparkles text-blue-600 text-3xl animate-bounce"></i>
                   </div>
@@ -599,9 +693,16 @@ const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose }) => {
                       Extraindo textos da etiqueta...
                     </h4>
                     <p className="text-[11px] text-blue-600 font-bold mt-0.5">
-                      IA identificando Serial, Patrimônio, Marca e Modelo com precisão cirúrgica
+                      Identificando Serial, Patrimônio, Marca e Modelo
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleResetLens}
+                    className="px-4 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-xl font-black text-[11px] uppercase transition-all shadow-sm"
+                  >
+                    Cancelar e Voltar à Câmera
+                  </button>
                 </div>
               )}
 

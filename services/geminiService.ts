@@ -1,5 +1,6 @@
-import { createWorker, OEM, PSM } from "tesseract.js";
+import { createWorker, OEM, PSM, type Worker } from "tesseract.js";
 import { Asset } from "../types";
+import { decodeAllBarcodesFromImage } from "./barcodeUtils";
 
 export interface DetectedText {
   text: string;
@@ -21,7 +22,10 @@ export interface OCRResult {
 
 const HOSTED_API_BASE = "https://ais-pre-pjjb2jie2ewffp6lf6g2rp-28350001985.us-west1.run.app";
 
-const getCandidateEndpoints = (path: string): Array<{ url: string; timeoutMs: number }> => {
+const getCandidateEndpoints = (
+  path: string,
+  context: "analyze" | "ocr"
+): Array<{ url: string; timeoutMs: number }> => {
   const endpoints: Array<{ url: string; timeoutMs: number }> = [];
   const seen = new Set<string>();
   const isBrowser = typeof window !== "undefined";
@@ -35,27 +39,40 @@ const getCandidateEndpoints = (path: string): Array<{ url: string; timeoutMs: nu
   };
 
   if (isBrowser && !isFile) {
-    pushEndpoint(path, 25000);
+    pushEndpoint(path, context === "ocr" ? 9000 : 25000);
   }
 
   const injectedBase = isBrowser ? String((window as any).__CIRION_API_BASE__ || "").replace(/\/+$/, "") : "";
   if (injectedBase && injectedBase !== currentOrigin) {
-    pushEndpoint(`${injectedBase}${path}`, isFile ? 4500 : 12000);
+    pushEndpoint(`${injectedBase}${path}`, context === "ocr" ? (isFile ? 3500 : 8000) : 12000);
   }
 
-  if (HOSTED_API_BASE && HOSTED_API_BASE !== currentOrigin) {
-    pushEndpoint(`${HOSTED_API_BASE}${path}`, isFile ? 4000 : 12000);
+  if (isFile && HOSTED_API_BASE && HOSTED_API_BASE !== currentOrigin) {
+    pushEndpoint(`${HOSTED_API_BASE}${path}`, context === "ocr" ? 2500 : 10000);
   }
 
   if (isFile) {
-    pushEndpoint(`http://localhost:3000${path}`, 2500);
+    pushEndpoint(`http://localhost:3000${path}`, context === "ocr" ? 2000 : 4000);
   }
 
   return endpoints;
 };
 
-const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs: number): Promise<Response> => {
+const fetchWithTimeoutAndSignal = async (
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> => {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, {
@@ -64,6 +81,9 @@ const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs: numbe
     });
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 };
 
@@ -72,14 +92,18 @@ type ProxyContext = "analyze" | "ocr";
 const postToGeminiProxy = async <T>(
   path: string,
   payload: unknown,
-  context: ProxyContext
+  context: ProxyContext,
+  externalSignal?: AbortSignal
 ): Promise<T> => {
-  const endpoints = getCandidateEndpoints(path);
+  const endpoints = getCandidateEndpoints(path, context);
   let lastServerError: string | null = null;
 
   for (const { url, timeoutMs } of endpoints) {
+    if (externalSignal?.aborted) {
+      throw new DOMException("Operação cancelada pelo usuário.", "AbortError");
+    }
     try {
-      const response = await fetchWithTimeout(
+      const response = await fetchWithTimeoutAndSignal(
         url,
         {
           method: "POST",
@@ -88,12 +112,12 @@ const postToGeminiProxy = async <T>(
           },
           body: JSON.stringify(payload),
         },
-        timeoutMs
+        timeoutMs,
+        externalSignal
       );
 
       const contentType = response.headers.get("content-type") || "";
       if (!contentType.includes("application/json")) {
-        // Static host or auth redirect returned HTML -> try next endpoint
         continue;
       }
 
@@ -103,12 +127,15 @@ const postToGeminiProxy = async <T>(
       }
 
       lastServerError = data?.error || `Erro HTTP ${response.status} ao consultar o servidor.`;
-      // On local relative endpoint, a 4xx/5xx from our own server is authoritative
       if (url.startsWith("/")) {
         break;
       }
-    } catch {
-      // Network error, CORS, timeout or unreachable endpoint -> try next endpoint
+    } catch (err: any) {
+      if (externalSignal?.aborted || err?.name === "AbortError") {
+        if (externalSignal?.aborted) {
+          throw new DOMException("Operação cancelada pelo usuário.", "AbortError");
+        }
+      }
       continue;
     }
   }
@@ -138,7 +165,7 @@ const postToGeminiProxy = async <T>(
 
 // =========================================================
 // LOCAL BROWSER OCR ENGINE FALLBACK (Google Lens Offline/HTML)
-// Combines native BarcodeDetector + Tesseract.js OCR
+// Combines ZXing + BarcodeDetector + cached Tesseract.js OCR
 // =========================================================
 
 const KNOWN_BRANDS = [
@@ -190,6 +217,75 @@ const MODEL_KEYWORDS = [
   "SURFACE",
 ];
 
+let cachedOcrWorkerPromise: Promise<Worker> | null = null;
+
+const getOrCreateOcrWorker = async (): Promise<Worker> => {
+  if (cachedOcrWorkerPromise) {
+    return cachedOcrWorkerPromise;
+  }
+
+  cachedOcrWorkerPromise = new Promise<Worker>((resolve, reject) => {
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cachedOcrWorkerPromise = null;
+        reject(new Error("Tempo esgotado ao carregar o motor OCR local."));
+      }
+    }, 15000);
+
+    createWorker("eng", OEM.LSTM_ONLY, {
+      workerBlobURL: true,
+      errorHandler: (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          cachedOcrWorkerPromise = null;
+          reject(err instanceof Error ? err : new Error(String(err || "Erro no worker OCR")));
+        }
+      },
+    })
+      .then(async (worker) => {
+        if (settled) {
+          try {
+            await worker.terminate();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        try {
+          await worker.setParameters({
+            tessedit_pageseg_mode: PSM.AUTO,
+          });
+          settled = true;
+          clearTimeout(timeout);
+          resolve(worker);
+        } catch (err) {
+          settled = true;
+          clearTimeout(timeout);
+          cachedOcrWorkerPromise = null;
+          try {
+            await worker.terminate();
+          } catch {
+            // ignore
+          }
+          reject(err);
+        }
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          cachedOcrWorkerPromise = null;
+          reject(err);
+        }
+      });
+  });
+
+  return cachedOcrWorkerPromise;
+};
+
 const loadImageElement = (src: string): Promise<HTMLImageElement> => {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -234,50 +330,6 @@ const classifyTokenType = (raw: string, fullLine = ""): DetectedText["type"] => 
   return "generic";
 };
 
-const detectBarcodesFromImage = async (
-  img: HTMLImageElement
-): Promise<Array<{ rawValue: string; bbox?: { x: number; y: number; width: number; height: number } }>> => {
-  if (typeof window === "undefined" || !("BarcodeDetector" in window)) {
-    return [];
-  }
-  try {
-    // @ts-ignore - BarcodeDetector is Chromium native Web API
-    const detector = new window.BarcodeDetector({
-      formats: [
-        "code_128",
-        "code_39",
-        "code_93",
-        "codabar",
-        "ean_13",
-        "ean_8",
-        "qr_code",
-        "upc_a",
-        "upc_e",
-        "itf",
-        "data_matrix",
-        "pdf417",
-        "aztec",
-      ],
-    });
-    const results = await detector.detect(img);
-    return (Array.isArray(results) ? results : [])
-      .map((item: any) => ({
-        rawValue: String(item?.rawValue || "").trim(),
-        bbox: item?.boundingBox
-          ? {
-              x: Number(item.boundingBox.x || 0),
-              y: Number(item.boundingBox.y || 0),
-              width: Number(item.boundingBox.width || 0),
-              height: Number(item.boundingBox.height || 0),
-            }
-          : undefined,
-      }))
-      .filter((r) => r.rawValue.length > 0);
-  } catch {
-    return [];
-  }
-};
-
 const parseStructuredFields = (
   fullText: string,
   detectedTexts: DetectedText[]
@@ -293,17 +345,19 @@ const parseStructuredFields = (
     .filter(Boolean);
 
   for (const line of lines) {
-    // Serial explicit labels: S/N: XYZ, Serial: XYZ, Service Tag: XYZ
     if (!suggestedSerial) {
-      const snMatch = line.match(/(?:S\/N|SERIAL(?:\s*NO\.?|\s*NUMBER)?|SERVICE\s*TAG|\bSN\b)\s*[:#-]?\s*([A-Z0-9-]{5,24})/i);
+      const snMatch = line.match(
+        /(?:S\/N|SERIAL(?:\s*NO\.?|\s*NUMBER)?|SERVICE\s*TAG|\bSN\b)\s*[:#-]?\s*([A-Z0-9-]{5,24})/i
+      );
       if (snMatch?.[1]) {
         suggestedSerial = snMatch[1].trim();
       }
     }
 
-    // Patrimonio explicit labels
     if (!suggestedPatrimonio) {
-      const patLabelMatch = line.match(/(?:PATRIM[ÔO]NIO|TOMBO|ASSET\s*TAG)\s*[:#-]?\s*([A-Z0-9-]{4,24})/i);
+      const patLabelMatch = line.match(
+        /(?:PATRIM[ÔO]NIO|TOMBO|ASSET\s*TAG)\s*[:#-]?\s*([A-Z0-9-]{4,24})/i
+      );
       if (patLabelMatch?.[1]) {
         suggestedPatrimonio = patLabelMatch[1].trim();
       } else {
@@ -314,7 +368,6 @@ const parseStructuredFields = (
       }
     }
 
-    // Brand detection (prefer OEM brands over CIRION if both appear)
     const upperLine = line.toUpperCase();
     for (const brand of KNOWN_BRANDS) {
       const brandRegex = new RegExp(`\\b${brand.replace("-", "[-\\s]?")}\\b`, "i");
@@ -325,9 +378,10 @@ const parseStructuredFields = (
       }
     }
 
-    // Model detection
     if (!suggestedModelo) {
-      const explicitModel = line.match(/(?:MODEL(?:O)?|M\/N)\s*[:#-]?\s*([A-Z0-9][A-Z0-9\s._/-]{2,35})/i);
+      const explicitModel = line.match(
+        /(?:MODEL(?:O)?|M\/N)\s*[:#-]?\s*([A-Z0-9][A-Z0-9\s._/-]{2,35})/i
+      );
       if (explicitModel?.[1]) {
         suggestedModelo = explicitModel[1].trim();
       } else {
@@ -343,7 +397,6 @@ const parseStructuredFields = (
     }
   }
 
-  // Fallback heuristics from detected items if explicit prefixes weren't printed
   if (!suggestedPatrimonio) {
     suggestedPatrimonio = detectedTexts.find((d) => d.type === "patrimonio")?.text;
   }
@@ -371,13 +424,20 @@ const parseStructuredFields = (
   };
 };
 
-const runLocalBrowserOCR = async (base64Image: string): Promise<OCRResult> => {
+const runLocalBrowserOCR = async (
+  base64Image: string,
+  externalSignal?: AbortSignal
+): Promise<OCRResult> => {
+  if (externalSignal?.aborted) {
+    throw new DOMException("Operação cancelada pelo usuário.", "AbortError");
+  }
+
   const img = await loadImageElement(base64Image);
   const imgWidth = img.naturalWidth || 1;
   const imgHeight = img.naturalHeight || 1;
 
-  // 1. Run native BarcodeDetector (zero-network, instant)
-  const barcodes = await detectBarcodesFromImage(img);
+  // 1. Decode all 1D/2D barcodes offline immediately (ZXing + native BarcodeDetector)
+  const barcodes = await decodeAllBarcodesFromImage(img);
   const detectedTexts: DetectedText[] = [];
   const seenTexts = new Set<string>();
 
@@ -402,35 +462,41 @@ const runLocalBrowserOCR = async (base64Image: string): Promise<OCRResult> => {
     });
   }
 
-  // 2. Run Tesseract.js OCR in browser WebWorker
+  if (externalSignal?.aborted) {
+    throw new DOMException("Operação cancelada pelo usuário.", "AbortError");
+  }
+
+  // 2. Run cached Tesseract.js OCR with strict timeout & abort guard
   let ocrText = "";
   let ocrError: unknown = null;
-  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
 
   try {
-    const workerPromise = createWorker("por+eng", OEM.LSTM_ONLY, {
-      workerBlobURL: true,
-      errorHandler: (err) => {
-        ocrError = err;
-      },
-    });
-
-    worker = await Promise.race([
-      workerPromise,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Tempo esgotado ao carregar o motor OCR local.")), 30000)
-      ),
+    const worker = await Promise.race([
+      getOrCreateOcrWorker(),
+      new Promise<never>((_, reject) => {
+        if (!externalSignal) return;
+        const onAbort = () => reject(new DOMException("Operação cancelada pelo usuário.", "AbortError"));
+        if (externalSignal.aborted) onAbort();
+        else externalSignal.addEventListener("abort", onAbort, { once: true });
+      }),
     ]);
-
-    await worker.setParameters({
-      tessedit_pageseg_mode: PSM.AUTO,
-    });
 
     const recognizeResult = await Promise.race([
       worker.recognize(base64Image, {}, { text: true, blocks: true }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Tempo esgotado ao processar a imagem no OCR local.")), 30000)
-      ),
+      new Promise<never>((_, reject) => {
+        const t = setTimeout(
+          () => reject(new Error("Tempo esgotado no reconhecimento local de imagem.")),
+          15000
+        );
+        if (externalSignal) {
+          const onAbort = () => {
+            clearTimeout(t);
+            reject(new DOMException("Operação cancelada pelo usuário.", "AbortError"));
+          };
+          if (externalSignal.aborted) onAbort();
+          else externalSignal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
     ]);
 
     const page = recognizeResult?.data;
@@ -457,7 +523,6 @@ const runLocalBrowserOCR = async (base64Image: string): Promise<OCRResult> => {
             });
           }
 
-          // Also expose distinct codes/words (like Serial, Asset Tag, Brand) from the line
           const words = Array.isArray(line?.words) ? line.words : [];
           for (const word of words) {
             const wordText = String(word?.text || "")
@@ -482,19 +547,14 @@ const runLocalBrowserOCR = async (base64Image: string): Promise<OCRResult> => {
         }
       }
     }
-  } catch (err) {
-    ocrError = err;
-  } finally {
-    if (worker) {
-      try {
-        await worker.terminate();
-      } catch {
-        // ignore termination error
-      }
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      throw err;
     }
+    ocrError = err;
+    cachedOcrWorkerPromise = null;
   }
 
-  // Combine barcodes + OCR text
   const barcodeLines = barcodes
     .map((b) => b.rawValue)
     .filter((code) => !ocrText.toUpperCase().includes(code.toUpperCase()));
@@ -502,7 +562,7 @@ const runLocalBrowserOCR = async (base64Image: string): Promise<OCRResult> => {
 
   if (!combinedFullText && ocrError && barcodes.length === 0) {
     throw new Error(
-      "Não foi possível executar o leitor OCR offline. Verifique sua conexão com a internet para carregar o pacote de idiomas do Google Lens ou tente a aba Código de Barras."
+      "Não foi possível executar o leitor OCR offline. Verifique sua conexão ou aproxime a etiqueta e tente novamente."
     );
   }
 
@@ -534,7 +594,11 @@ export const geminiService = {
     return data.result || "Nenhum dado retornado.";
   },
 
-  performOCR: async (base64Image: string, mimeType: string = "image/jpeg"): Promise<OCRResult> => {
+  performOCR: async (
+    base64Image: string,
+    mimeType: string = "image/jpeg",
+    signal?: AbortSignal
+  ): Promise<OCRResult> => {
     try {
       return await postToGeminiProxy<OCRResult>(
         "/api/gemini/ocr",
@@ -542,11 +606,14 @@ export const geminiService = {
           image: base64Image,
           mimeType,
         },
-        "ocr"
+        "ocr",
+        signal
       );
-    } catch {
-      // Fallback real em navegador (Tesseract.js + BarcodeDetector) para funcionar no HTML autônomo / offline
-      return await runLocalBrowserOCR(base64Image);
+    } catch (err: any) {
+      if (err?.name === "AbortError" || signal?.aborted) {
+        throw err;
+      }
+      return await runLocalBrowserOCR(base64Image, signal);
     }
   },
 };
