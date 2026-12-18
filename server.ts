@@ -30,10 +30,18 @@ const getAI = () => {
   return aiInstance;
 };
 
+const modelCooldownUntil = new Map<string, number>();
+const MODEL_COOLDOWN_MS = 5 * 60 * 1000;
+
 const callWithFallbackModel = async (ai: any, params: any): Promise<any> => {
   const fallbackChain = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
   const currentModel = params.model || "gemini-4-hydrogen";
-  const orderedModels = [currentModel, ...fallbackChain.filter((m) => m !== currentModel)];
+  const uniqueModels = [currentModel, ...fallbackChain.filter((m) => m !== currentModel)];
+  const now = Date.now();
+  const orderedModels = [
+    ...uniqueModels.filter((m) => (modelCooldownUntil.get(m) || 0) <= now),
+    ...uniqueModels.filter((m) => (modelCooldownUntil.get(m) || 0) > now),
+  ];
 
   let lastError: any = null;
   for (let i = 0; i < orderedModels.length; i++) {
@@ -65,10 +73,15 @@ const callWithFallbackModel = async (ai: any, params: any): Promise<any> => {
         errorStr.includes("404") ||
         errorStr.includes("not found");
 
+      if (isRetryable) {
+        modelCooldownUntil.set(modelName, Date.now() + MODEL_COOLDOWN_MS);
+      }
+
       if (!isRetryable || i === orderedModels.length - 1) {
         throw error;
       }
-      console.warn(`[Gemini Fallback Backend] Modelo ${modelName} falhou (${errorStr.slice(0, 120)}). Alternando para ${orderedModels[i + 1]}...`);
+
+      await new Promise((resolve) => setTimeout(resolve, 250 * (i + 1)));
     }
   }
   throw lastError;
