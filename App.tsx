@@ -109,6 +109,7 @@ const App: React.FC = () => {
   const [showScanner, setShowScanner] = useState(false);
   const [loading, setLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [formFeedback, setFormFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [aiAnalysis, setAiAnalysis] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
@@ -646,11 +647,15 @@ const App: React.FC = () => {
     );
 
     if (isDuplicate) {
-      alert(`Atenção: O Número de Serial "${formData.serial}" já está cadastrado no sistema!`);
+      setFormFeedback({
+        type: 'error',
+        text: `Atenção: O Número de Serial "${formData.serial}" já está cadastrado no sistema!`
+      });
       serialInputRef.current?.focus();
       return;
     }
 
+    setFormFeedback(null);
     setIsSaving(true);
 
     // Persiste novos valores customizados para garantir inclusão automática e imediata em todos os comboboxes
@@ -670,9 +675,10 @@ const App: React.FC = () => {
         setIsCustomModel(false);
         setIsCustomStatus(false);
         setIsCustomSituacao(false);
-        alert(`✅ Ativo "${formData.serial || formData.NumeroPatrimonio}" atualizado com sucesso no controle corporativo Cirion Technologies via Microsoft Authenticator!`);
+        setFormFeedback(null);
       } else {
-        const newSaved = await assetService.addAsset(formData);
+        await assetService.addAsset(formData);
+        const savedLabel = `${formData.serial || formData.NumeroPatrimonio} (${formData.marca} ${formData.modelo})`.trim();
         
         setIsCustomType(false);
         setIsCustomBrand(false);
@@ -694,13 +700,18 @@ const App: React.FC = () => {
           serialInputRef.current?.focus();
         }, 50);
 
-        // Notificação de sucesso confirmada via Microsoft Authenticator
-        alert(`✅ Ativo "${formData.serial || formData.NumeroPatrimonio}" (${formData.marca} ${formData.modelo}) cadastrado e integrado com sucesso no controle corporativo Cirion Technologies via Microsoft Authenticator!`);
+        setFormFeedback({
+          type: 'success',
+          text: `Ativo "${savedLabel}" cadastrado com sucesso! Pronto para bipar o próximo item ou clique em Sair.`
+        });
       }
       
       fetchAssets();
     } catch (err) {
-      alert('Erro ao salvar as informações localmente.');
+      setFormFeedback({
+        type: 'error',
+        text: 'Erro ao salvar as informações. Verifique os dados e tente novamente.'
+      });
     } finally {
       setIsSaving(false);
     }
@@ -1028,6 +1039,7 @@ const App: React.FC = () => {
   const openNewForm = () => {
     setEditingAsset(null); 
     setFormData(getInitialForm()); 
+    setFormFeedback(null);
     setIsCustomType(false);
     setIsCustomBrand(false);
     setIsCustomModel(false);
@@ -2264,6 +2276,21 @@ const App: React.FC = () => {
             </div>
             
             <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              {formFeedback && (
+                <div className={`mb-4 p-3.5 rounded-xl border-2 flex items-start justify-between gap-2 text-xs font-bold ${
+                  formFeedback.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                    : 'bg-red-50 border-red-300 text-red-800'
+                }`}>
+                  <div className="flex items-start gap-2">
+                    <i className={`fa-solid ${formFeedback.type === 'success' ? 'fa-circle-check text-emerald-600' : 'fa-triangle-exclamation text-red-600'} mt-0.5`}></i>
+                    <span>{formFeedback.text}</span>
+                  </div>
+                  <button type="button" onClick={() => setFormFeedback(null)} className="opacity-50 hover:opacity-100">
+                    <i className="fa-solid fa-xmark"></i>
+                  </button>
+                </div>
+              )}
               <form id="asset-form" onSubmit={handleSave} className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
                 <div className={`md:col-span-2 p-4 rounded-xl border-2 transition-all ${darkMode ? 'bg-blue-950/20 border-blue-900/50' : 'bg-blue-50 border-blue-200'}`}>
                   <div className="flex items-center justify-between mb-1.5">
