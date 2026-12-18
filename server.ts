@@ -1733,13 +1733,30 @@ Write-Host "=========================================================" -Foregrou
   });
 
   // 14. HTML Autônomo Blindado (Single-File Offline Distributable)
+  const buildStandaloneHtmlWithApiOrigin = (targetPath: string, req: express.Request): string => {
+    const rawHtml = fs.readFileSync(targetPath, "utf-8");
+    const protoHeader = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+    const hostHeader = String(req.get("host") || "").trim();
+    if (!hostHeader) return rawHtml;
+
+    const safeOrigin = JSON.stringify(`${protoHeader}://${hostHeader}`).replace(/<\//g, "\\x3c/");
+    const apiScript = `<script id="cirion-api-base-config">window.__CIRION_API_BASE__ = ${safeOrigin};</script>`;
+    const cleanHtml = rawHtml.replace(/<script id="cirion-api-base-config">[\s\S]*?<\/script>/g, "");
+
+    if (cleanHtml.includes("</head>")) {
+      const parts = cleanHtml.split("</head>");
+      return parts[0] + apiScript + "\n</head>" + parts.slice(1).join("</head>");
+    }
+    return apiScript + "\n" + cleanHtml;
+  };
+
   app.get("/cirion-coletor-standalone.html", (req, res) => {
     const filePath = path.join(process.cwd(), "public", "cirion-coletor-standalone.html");
     const fallbackPath = path.join(process.cwd(), "cirion-coletor-standalone.html");
     const target = fs.existsSync(filePath) ? filePath : fallbackPath;
     if (fs.existsSync(target)) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
-      return res.sendFile(target);
+      return res.send(buildStandaloneHtmlWithApiOrigin(target, req));
     }
     res.status(404).send("Arquivo autônomo não encontrado.");
   });
@@ -1754,8 +1771,10 @@ Write-Host "=========================================================" -Foregrou
         return res.status(404).json({ error: "Arquivo HTML autônomo não encontrado." });
       }
 
+      const htmlContent = buildStandaloneHtmlWithApiOrigin(target, req);
       res.setHeader("Content-Type", "text/html; charset=utf-8");
-      return res.download(target, "cirion-coletor-ativos-blindado.html");
+      res.setHeader("Content-Disposition", 'attachment; filename="cirion-coletor-ativos-blindado.html"');
+      return res.send(htmlContent);
     } catch (err: any) {
       res.status(500).json({ error: "Falha ao gerar download do HTML autônomo: " + err.message });
     }
